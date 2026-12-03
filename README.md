@@ -1,3 +1,22 @@
+# kd-yahs (SalukiHiC)
+
+`kd-yahs` (`0.1.0rc1`) is Kairyu-DNA's MIT-licensed Apple Silicon ARM64 and RAM-aware derivative of upstream `c-zhou/yahs` `v1.2.2` (pinned commit `9b2cc15740f03e84dffe248fab04445c994f17ab`).
+
+Key additions over upstream `YaHS v1.2.2` (preserving 0-diff AGP and FASTA scaffolding parity):
+
+- Fixed macOS 32-bit `HW_PHYSMEM`/`HW_USERMEM` RAM truncation bug (`asset.c` + `kd_budget.c`), replacing 2 GiB-capped BSD sysctl calls with 64-bit `hw.memsize` + Mach `vm_statistics64` on macOS and `/proc/meminfo` + cgroup v2/v1 detection on Linux.
+- Optional `libdeflate` BGZF and gzip reader (`kd_gzio.{h,c}`) accelerating Hi-C BAM (`bamlite.c`) and gzipped BED/PA5 (`asset.c`) ingestion with automatic `zlib` streaming fallback (`HAVE_LIBDEFLATE=0` or `KD_YAHS_FORCE_ZLIB=1`).
+- Advisory `--memory-budget <SIZE|auto>` option plugging directly into YaHS's `rss_limit` scaffolding check, plus `--doctor` diagnostics.
+- Fixed C99 `inline uint32_t div_ceil` linkage portability in `asset.c`.
+
+```sh
+make -j4 kd-yahs
+./kd-yahs --doctor
+./kd-yahs --memory-budget 4G -o scaffolds contigs.fa hic.bam
+```
+
+---
+
 # YaHS: yet another Hi-C scaffolding tool [![DOI](https://zenodo.org/badge/411044095.svg)](https://zenodo.org/badge/latestdoi/411044095)
 
 ## Overview

@@ -33,19 +33,20 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <zlib.h>
+#include "kd_gzio.h"
 
 #define SWAP(T, x, y) {T tmp = x; x = y; y = tmp;}
 #define MAX(x, y) (((x) > (y)) ? (x) : (y))
 #define MIN(x, y) (((x) < (y)) ? (x) : (y))
 #define MIN_MAX(x, min, max) MIN((MAX((x), (min))), (max))
-#define BUFF_SIZE 4096
+#define BUFF_SIZE 65536
 #define BIN_H 0x5941485342494E56
 #define BIN_V 0x2
 #define strcasecmp(s1, s2) strcmp_case_insensitive(s1, s2)
 
 typedef struct {
     int fd;
-    gzFile fp;
+    kd_gz_t *fp;
     void *stream;
     void *buffer;
     void *koaux;

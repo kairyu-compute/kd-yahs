@@ -1,0 +1,88 @@
+name: kd-yahs CI
+
+on:
+  push:
+    branches:
+      - main
+      - "release/**"
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-and-verify:
+    name: ${{ matrix.arch_label }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            arch_label: macos-arm64
+          - os: ubuntu-24.04-arm
+            arch_label: linux-arm64
+          - os: ubuntu-24.04
+            arch_label: linux-x86_64
+
+    steps:
+      - name: Checkout repository with full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install libdeflate pkg-config
+
+      - name: Install dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -q -y build-essential zlib1g-dev libdeflate-dev pkg-config python3
+
+      - name: Build stock yahs v1.2.2 baseline
+        run: |
+          git worktree add --detach /tmp/stock-yahs 9b2cc15740f03e84dffe248fab04445c994f17ab
+          make -C /tmp/stock-yahs -j4 yahs
+          /tmp/stock-yahs/yahs --version
+
+      - name: Build kd-yahs with libdeflate and verify portable flags
+        run: |
+          make clean
+          make -j4 HAVE_LIBDEFLATE=1 kd-yahs juicer agp_to_fasta | tee build.log
+          if grep -E "march=native|mcpu=native" build.log; then
+            echo "ERROR: non-portable native CPU flag detected"
+            exit 1
+          fi
+          ./kd-yahs --version
+          ./kd-yahs --doctor
+
+      - name: Verify libdeflate linkage (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          otool -L ./kd-yahs
+          otool -L ./kd-yahs | grep -i libdeflate
+
+      - name: Verify libdeflate linkage (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          ldd ./kd-yahs
+          ldd ./kd-yahs | grep -i libdeflate
+
+      - name: Run BAM and BED differential scaffolding parity suite (libdeflate)
+        run: |
+          python3 tests/ci_kd_yahs_parity.py \
+            --stock /tmp/stock-yahs/yahs \
+            --kd-yahs ./kd-yahs
+
+      - name: Verify pure zlib fallback build (HAVE_LIBDEFLATE=0)
+        run: |
+          make clean
+          make -j4 HAVE_LIBDEFLATE=0 kd-yahs juicer agp_to_fasta
+          ./kd-yahs --version
+          ./kd-yahs --doctor
+          python3 tests/ci_kd_yahs_parity.py \
+            --stock /tmp/stock-yahs/yahs \
+            --kd-yahs ./kd-yahs

@@ -34,6 +34,7 @@
 #define AF_VERSION "1.2.2"
 #define JUICER_VERSION "1.2.2"
 #define YAHS_VERSION "1.2.2"
+#define KD_YAHS_VERSION "0.1.0rc1"
 
 #endif
 

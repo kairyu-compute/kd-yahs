@@ -227,43 +227,38 @@ int get_target_end(bam1_t *b)
 #ifdef USE_VERBOSE_ZLIB_WRAPPERS
 // Versions of gzopen, gzread and gzclose that print up error messages
 
-gzFile bamlite_gzopen(const char *fn, const char *mode) {
-    gzFile fp;
+kd_gz_t *bamlite_gzopen(const char *fn, const char *mode) {
+    kd_gz_t *fp;
     if (strcmp(fn, "-") == 0) {
-        fp = gzdopen(fileno((strstr(mode, "r"))? stdin : stdout), mode);
+        fp = kd_gzdopen(fileno((strstr(mode, "r"))? stdin : stdout), mode);
         if (!fp) {
-            fprintf(stderr, "Couldn't open %s : %s",
+            fprintf(stderr, "Couldn't open %s : %s\n",
                     (strstr(mode, "r"))? "stdin" : "stdout",
                     strerror(errno));
         }
         return fp;
     }
-    if ((fp = gzopen(fn, mode)) == 0) {
+    if ((fp = kd_gzopen(fn, mode)) == 0) {
         fprintf(stderr, "Couldn't open %s : %s\n", fn,
                 errno ? strerror(errno) : "Out of memory");
     }
     return fp;
 }
 
-int bamlite_gzread(gzFile file, void *ptr, unsigned int len) {
-    int ret = gzread(file, ptr, len);
-    
+int bamlite_gzread(kd_gz_t *file, void *ptr, unsigned int len) {
+    int ret = kd_gzread(file, ptr, len);
     if (ret < 0) {
-        int errnum = 0;
-        const char *msg = gzerror(file, &errnum);
-        fprintf(stderr, "gzread error: %s\n",
-                Z_ERRNO == errnum ? strerror(errno) : msg);
+        fprintf(stderr, "gzread error: %s\n", errno ? strerror(errno) : "decompression error");
     }
     return ret;
 }
 
-int bamlite_gzclose(gzFile file) {
-    int ret = gzclose(file);
+int bamlite_gzclose(kd_gz_t *file) {
+    int ret = kd_gzclose(file);
     if (Z_OK != ret) {
         fprintf(stderr, "gzclose error: %s\n",
                           Z_ERRNO == ret ? strerror(errno) : zError(ret));
     }
-    
     return ret;
 }
 #endif /* USE_VERBOSE_ZLIB_WRAPPERS */

@@ -37,11 +37,14 @@
 #include <sys/resource.h>
 #include <sys/time.h>
 
+#include <sys/stat.h>
 #include "kseq.h"
 
 #include "asset.h"
+#include "kd_budget.h"
+#include "kd_gzio.h"
 
-KSTREAM_INIT(gzFile, gzread, gzseek, BUFF_SIZE)
+KSTREAM_INIT(kd_gz_t*, kd_gzread, kd_gzseek, BUFF_SIZE)
 
 void *kopen(const char *fn, int *_fd);
 int kclose(void *a);
@@ -91,52 +94,23 @@ double realtime(void)
 
 long physmem_total(void)
 {
-    #if defined _SC_PHYS_PAGES && defined _SC_PAGESIZE
-    {
-        /* This works on linux-gnu, solaris2 and cygwin */
-        long pages = sysconf(_SC_PHYS_PAGES);
-        long pagesize = sysconf(_SC_PAGESIZE);
-        if (0 <= pages && 0 <= pagesize)
-        return pages * pagesize;
+    kd_yahs_host_mem_t host;
+    kd_yahs_detect_host_memory(&host);
+    if (host.has_cgroup_limit && (host.total_bytes == 0 || host.cgroup_limit_bytes < host.total_bytes)) {
+        return (long)host.cgroup_limit_bytes;
     }
-    #elif defined CTL_HW && defined HW_PHYSMEM
-    { 
-        /* This works on *bsd and darwin */
-        unsigned int physmem;
-        size_t len = sizeof physmem;
-        static int mib[2] = { CTL_HW, HW_PHYSMEM };
-        if (sysctl (mib, ARRAY_SIZE(mib), &physmem, &len, NULL, 0) == 0
-            && len == sizeof (physmem))
-        return physmem;
-    }
-    #endif
-
-    return 0;
+    return (long)host.total_bytes;
 }
 
 long physmem_avail(void)
 {
-    #if defined _SC_AVPHYS_PAGES && defined _SC_PAGESIZE
-    {
-        /* This works on linux-gnu, solaris2 and cygwin */
-        long pages = sysconf(_SC_AVPHYS_PAGES);
-        long pagesize = sysconf(_SC_PAGESIZE);
-        if (0 <= pages && 0 <= pagesize)
-        return pages * pagesize;
+    kd_yahs_host_mem_t host;
+    kd_yahs_detect_host_memory(&host);
+    uint64_t avail = host.available_bytes;
+    if (host.has_cgroup_limit && (avail == 0 || host.cgroup_limit_bytes < avail)) {
+        avail = host.cgroup_limit_bytes;
     }
-    #elif defined CTL_HW && defined HW_USERMEM
-    {
-        /* This works on *bsd and darwin */
-        unsigned int usermem;
-        size_t len = sizeof usermem;
-        static int mib[2] = { CTL_HW, HW_USERMEM };
-        if (sysctl (mib, ARRAY_SIZE(mib), &usermem, &len, NULL, 0) == 0
-            && len == sizeof (usermem))
-        return usermem;
-    }
-    #endif
-
-    return 0;
+    return (long)avail;
 }
 
 void ram_limit(long *total, long *avail)
@@ -144,13 +118,13 @@ void ram_limit(long *total, long *avail)
     long t, a, a1;
     struct rlimit lim;
     getrlimit(RLIMIT_RSS, &lim);
-    a = lim.rlim_cur;
+    a = (lim.rlim_cur == RLIM_INFINITY) ? -1 : (long) lim.rlim_cur;
     getrlimit(RLIMIT_AS, &lim);
-    a = MAX(a, (long) lim.rlim_cur);
-    // a1 = (long) (sysconf(_SC_AVPHYS_PAGES) * sysconf(_SC_PAGESIZE));
+    if (lim.rlim_cur != RLIM_INFINITY) {
+        a = (a > 0) ? MIN(a, (long) lim.rlim_cur) : (long) lim.rlim_cur;
+    }
     a1 = physmem_avail();
-    a = a > 0? MIN(a, a1) : a1;
-    // t = sysconf(_SC_PHYS_PAGES) * sysconf(_SC_PAGESIZE);
+    a = (a > 0 && a1 > 0) ? MIN(a, a1) : (a1 > 0 ? a1 : a);
     t = physmem_total();
     *avail = a;
     *total = t;
@@ -187,7 +161,7 @@ int8_t is_read_pair(const char *rname0, const char *rname1)
     return 0;
 }
 
-inline uint32_t div_ceil(uint64_t x, uint32_t y)
+uint32_t div_ceil(uint64_t x, uint32_t y)
 {
     uint64_t b = (MAX(x, 1) - 1) / y;
     assert(b < UINT32_MAX);
@@ -281,16 +255,29 @@ iostream_t *iostream_open(const char *spath)
     iostream = (iostream_t *) calloc(1, sizeof(iostream_t));
     if (iostream == NULL)
         return NULL;
-    iostream->koaux = kopen(spath, &iostream->fd);
-    if (iostream->koaux == 0) {
-        free(iostream);
-        return NULL;
-    }
-    iostream->fp = gzdopen(iostream->fd, "r");
-    if (iostream->fp == Z_NULL) {
-        kclose(iostream->koaux);
-        free(iostream);
-        return NULL;
+    iostream->fd = -1;
+
+    struct stat st;
+    if (spath != NULL && strcmp(spath, "-") != 0 && spath[0] != '<' &&
+        strstr(spath, "://") == NULL && stat(spath, &st) == 0 && S_ISREG(st.st_mode)) {
+        iostream->fp = kd_gzopen(spath, "r");
+        if (iostream->fp == NULL) {
+            free(iostream);
+            return NULL;
+        }
+        iostream->koaux = NULL;
+    } else {
+        iostream->koaux = kopen(spath, &iostream->fd);
+        if (iostream->koaux == 0) {
+            free(iostream);
+            return NULL;
+        }
+        iostream->fp = kd_gzdopen(iostream->fd, "r");
+        if (iostream->fp == NULL) {
+            kclose(iostream->koaux);
+            free(iostream);
+            return NULL;
+        }
     }
     iostream->stream = ks_init(iostream->fp);
     iostream->buffer = kstring_init(BUFF_SIZE);
@@ -303,8 +290,8 @@ void iostream_close(iostream_t *iostream)
     if (!iostream) return;
     ks_destroy(iostream->stream);
     kstring_destroy(iostream->buffer);
-    gzclose(iostream->fp);
-    kclose(iostream->koaux);
+    kd_gzclose(iostream->fp);
+    if (iostream->koaux) kclose(iostream->koaux);
     free(iostream);
 }
 

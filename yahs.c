@@ -43,6 +43,7 @@
 #include "telo.h"
 #include "asset.h"
 #include "version.h"
+#include "kd_budget.h"
 
 #undef DEBUG_ERROR_BREAK
 #undef DEBUG_GRAPH_PRUNE
@@ -448,7 +449,7 @@ static void print_asm_stats(uint64_t *n_stats, uint32_t *l_stats, int all)
 #endif
 }
 
-int run_yahs(char *fai, char *agp, char *link_file, uint32_t ml, uint8_t mq, char *out, int *resolutions, int nr, int rr, re_cuts_t *re_cuts, int8_t *telo_ends, uint32_t d_min_cell, double d_mass_frac, int no_contig_ec, int no_scaffold_ec, int no_mem_check)
+int run_yahs(char *fai, char *agp, char *link_file, uint32_t ml, uint8_t mq, char *out, int *resolutions, int nr, int rr, re_cuts_t *re_cuts, int8_t *telo_ends, uint32_t d_min_cell, double d_mass_frac, int no_contig_ec, int no_scaffold_ec, int no_mem_check, const char *mem_budget_arg, uint64_t mem_budget_bytes, int mem_budget_auto)
 {
     int ec_round, resolution, re, r, rn, rc, ex;
     uint64_t n50;
@@ -461,6 +462,29 @@ int run_yahs(char *fai, char *agp, char *link_file, uint32_t ml, uint8_t mq, cha
     long rss_total, rss_limit;  
     
     ram_limit(&rss_total, &rss_limit);
+    if (mem_budget_arg != NULL) {
+        kd_yahs_host_mem_t host;
+        kd_yahs_detect_host_memory(&host);
+        uint64_t host_cap = host.total_bytes;
+        if (host.has_cgroup_limit && (host_cap == 0 || host.cgroup_limit_bytes < host_cap)) {
+            host_cap = host.cgroup_limit_bytes;
+        }
+        uint64_t eff = mem_budget_bytes;
+        if (mem_budget_auto || eff == 0) {
+            eff = (host_cap > 0) ? (host_cap * 4ULL / 5ULL) : (8ULL << 30);
+        } else if (host_cap > 0 && eff > host_cap) {
+            eff = host_cap;
+        }
+        if (rss_limit <= 0 || (long)eff < rss_limit) {
+            rss_limit = (long)eff;
+        } else {
+            /* Explicit budget caps rss_limit directly */
+            rss_limit = (long)eff;
+        }
+        fprintf(stderr, "[I::kd-yahs] advisory --memory-budget=%s -> effective=%.3fGB (host=%.3fGB, cgroup=%s)\n",
+                mem_budget_arg, (double) rss_limit / GB, (double) host.total_bytes / GB,
+                host.has_cgroup_limit ? "active" : "none");
+    }
     fprintf(stderr, "[I::%s] RAM total: %.3fGB\n", __func__, (double) rss_total / GB);
     fprintf(stderr, "[I::%s] RAM limit: %.3fGB\n", __func__, (double) rss_limit / GB);
     if (no_mem_check)
@@ -690,7 +714,7 @@ static int default_nr(char *fai, uint32_t ml)
 
 static void print_help(FILE *fp_help, int is_long_help)
 {
-    fprintf(fp_help, "Usage: yahs [options] <contigs.fa> <hic.bed>|<hic.bam>|<hic.pa5>|<hic.bin>\n");
+    fprintf(fp_help, "Usage: kd-yahs [options] <contigs.fa> <hic.bed>|<hic.bam>|<hic.pa5>|<hic.bin>\n");
     fprintf(fp_help, "Options:\n");
     fprintf(fp_help, "    -a FILE                AGP file (for rescaffolding) [none]\n");
     fprintf(fp_help, "    -r INT[,INT,...]       list of resolutions in ascending order [automate]\n");
@@ -702,6 +726,8 @@ static void print_help(FILE *fp_help, int is_long_help)
     fprintf(fp_help, "    --no-contig-ec         do not do contig error correction\n");
     fprintf(fp_help, "    --no-scaffold-ec       do not do scaffold error correction\n");
     fprintf(fp_help, "    --no-mem-check         do not do memory check at runtime\n");
+    fprintf(fp_help, "    --memory-budget STR    advisory RAM budget (e.g. 2G, 8G, 16G, auto) capping scaffolding RAM limit\n");
+    fprintf(fp_help, "    --doctor               print platform, I/O backend, and 64-bit host/cgroup RAM diagnostics and exit\n");
     fprintf(fp_help, "    --file-type   STR      input file type BED|BAM|PA5|BIN, file name extension is ignored if set\n");
     fprintf(fp_help, "    --read-length          read length (required for PA5 format input) [150]\n");
     fprintf(fp_help, "    --telo-motif  STR      telomeric sequence motif\n");
@@ -740,6 +766,8 @@ static ko_longopt_t long_options[] = {
     { "telo-motif",        ko_required_argument, 312 },
     { "print-telo-motifs", ko_no_argument, 313 },
     { "convert-to-binary", ko_no_argument, 314 },
+    { "memory-budget",     ko_required_argument, 315 },
+    { "doctor",            ko_no_argument, 316 },
     { "help",              ko_no_argument, 'h' },
     { "version",           ko_no_argument, 'V' },
     { 0, 0, 0 }
@@ -760,6 +788,10 @@ int main(int argc, char *argv[])
     char *fa, *fai, *agp, *link_file, *out, *restr, *ecstr, *ext1, *ext2, *link_bin_file, *agp_final, *fa_final;
     int *resolutions, nr, rr, mq, ml, rl;
     int no_contig_ec, no_scaffold_ec, no_mem_check, d_min_cell, print_telomotifs, convert_binary;
+    const char *mem_budget_arg = NULL;
+    uint64_t mem_budget_bytes = 0;
+    int mem_budget_auto = 0;
+    int run_doctor = 0;
     int8_t *telo_ends;
     double q_drop, d_mass_frac;
     enum fileTypes f_type;
@@ -847,10 +879,14 @@ int main(int argc, char *argv[])
             print_telomotifs = 1;
         } else if (c == 314) {
             convert_binary = 1;
+        } else if (c == 315) {
+            mem_budget_arg = opt.arg;
+        } else if (c == 316) {
+            run_doctor = 1;
         } else if (c == 'v') {
             VERBOSE = atoi(opt.arg);
         } else if (c == 'V') {
-            puts(YAHS_VERSION);
+            printf("%s (kd-yahs %s)\n", YAHS_VERSION, KD_YAHS_VERSION);
             return 0;
         } else if (c == 'h') {
             fp_help = stdout;
@@ -871,6 +907,18 @@ int main(int argc, char *argv[])
     if (fp_help == stdout) {
         print_help(stdout, is_long_help);
         return 0;
+    }
+
+    if (run_doctor) {
+        kd_yahs_print_doctor(stdout, KD_YAHS_VERSION, YAHS_VERSION);
+        return 0;
+    }
+
+    if (mem_budget_arg != NULL) {
+        if (!kd_yahs_parse_memory_budget(mem_budget_arg, &mem_budget_bytes, &mem_budget_auto)) {
+            fprintf(stderr, "[E::kd-yahs] invalid --memory-budget value: \"%s\" (expected e.g. 2G, 8G, 16G, auto)\n", mem_budget_arg);
+            return 1;
+        }
     }
 
     if (print_telomotifs) {
@@ -1089,7 +1137,7 @@ int main(int argc, char *argv[])
 
     if (convert_binary) goto final_clean;
 
-    ret = run_yahs(fai, agp, link_bin_file, ml, mq8, out, resolutions, nr, rr, re_cuts, telo_ends, d_min_cell, d_mass_frac, no_contig_ec, no_scaffold_ec, no_mem_check);
+    ret = run_yahs(fai, agp, link_bin_file, ml, mq8, out, resolutions, nr, rr, re_cuts, telo_ends, d_min_cell, d_mass_frac, no_contig_ec, no_scaffold_ec, no_mem_check, mem_budget_arg, mem_budget_bytes, mem_budget_auto);
     
     if (ret == 0) {
         agp_final = (char *) malloc(strlen(out) + 35);
